@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Plus,
+import {
   CheckCircle2,
   Download,
   ListChecks,
@@ -19,6 +19,8 @@ import { AccessDenied } from "@/components/access-denied";
 import { downloadQuoteHtml, printQuotePdf } from "@/lib/quote-export";
 import { MoreActions } from "@/components/more-actions";
 import { CustomizerQuoteBuilder } from "@/components/customizer-quote-builder";
+import { GeneralQuotationBuilder } from "@/components/general-quotation-builder";
+import { generalTotals, initGeneralState, withVatLine, type GeneralVat } from "@/lib/general-quote";
 import { CollapsibleCard } from "@/components/collapsible-card";
 import { Toolbar } from "@/components/app-shell";
 import { EmptyState } from "@/components/empty-state";
@@ -61,11 +63,16 @@ import {
   type FabOp,
   type SteelCategory,
 } from "@/lib/steel-calc";
+import { readDxfPricingSheet } from "@/lib/dxf-pricing-sheet";
 import { useLife } from "@/lib/store";
 import type { MarketplaceProduct, Quotation, QuoteLineItem, QuoteType } from "@/lib/types";
 
 const QUOTE_TYPES: { value: QuoteType; label: string; blurb: string }[] = [
-  { value: "general", label: "General", blurb: "A simple one-line estimate" },
+  {
+    value: "general",
+    label: "General",
+    blurb: "Products, DXF/CNC cuts, material credits, fabrication, labour & extras, VAT",
+  },
   {
     value: "steel",
     label: "Steel & materials",
@@ -765,8 +772,20 @@ function QuoteWizard({
   const [businessFilter, setBusinessFilter] = useState(
     initial?.pricingBusinessId ?? selectedBusiness?.business_id ?? "",
   );
-  const [generalTotal, setGeneralTotal] = useState(initial?.total ?? "");
-  const [lineItems, setLineItems] = useState<QuoteLineItem[]>(initial?.lineItems ?? []);
+  // "General" quotes: line items are tagged by section; VAT is derived from the settings below.
+  const generalInit = useMemo(
+    () =>
+      initial?.quoteType === "general"
+        ? initGeneralState(initial.lineItems, Number(initial.total) || 0)
+        : null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+  const [vat, setVat] = useState<GeneralVat>(generalInit?.vat ?? { apply: true, rate: "16" });
+  const [projectRef, setProjectRef] = useState("");
+  const [lineItems, setLineItems] = useState<QuoteLineItem[]>(
+    generalInit?.items ?? initial?.lineItems ?? [],
+  );
   const [selectedMaterialId, setSelectedMaterialId] = useState<string>("");
   const [steelMode, setSteelMode] = useState<"catalogue" | "advanced">("catalogue");
 
@@ -840,7 +859,10 @@ function QuoteWizard({
     return Array.from(byId.values());
   }, [businessServices, selectedBusiness?.business_name, catalog]);
 
-  const runningTotal = lineItems.reduce((s, li) => s + li.amount, 0);
+  const runningTotal =
+    quoteType === "general"
+      ? generalTotals(lineItems, vat).grand
+      : lineItems.reduce((s, li) => s + li.amount, 0);
 
   function addLineItem(li: QuoteLineItem) {
     setLineItems((prev) => [...prev, li]);
@@ -857,8 +879,17 @@ function QuoteWizard({
       return toast.error("You cannot send a quotation to your own account. Choose a different customer.");
     }
     if (quoteType === "general") {
-      if (!generalTotal) return toast.error("Enter a total.");
-      onSubmit({ customerId, total: generalTotal, notes, quoteType: "general" });
+      if (!lineItems.length) return toast.error("Add at least one item.");
+      const { grand } = generalTotals(lineItems, vat);
+      if (grand <= 0) return toast.error("The total must be more than zero — check your credits.");
+      const ref = projectRef.trim();
+      onSubmit({
+        customerId,
+        total: String(grand),
+        notes: ref ? `Ref: ${ref}${notes.trim() ? `\n${notes}` : ""}` : notes,
+        quoteType: "general",
+        lineItems: withVatLine(lineItems, vat),
+      });
       return;
     }
     if (!lineItems.length) return toast.error("Add at least one item.");
@@ -899,6 +930,7 @@ function QuoteWizard({
         onClick={() => {
           setQuoteType(null);
           setLineItems([]);
+          setProjectRef("");
           setSelectedMaterialId("");
         }}
       >
@@ -930,14 +962,25 @@ function QuoteWizard({
       </Field>
 
       {quoteType === "general" ? (
-        <Field label="Total (KSh)">
-          <Input
-            type="number"
-            min={0}
-            value={generalTotal}
-            onChange={(e) => setGeneralTotal(e.target.value)}
-          />
-        </Field>
+        <GeneralQuotationBuilder
+          products={catalog}
+          customizerProducts={businessProducts || []}
+          items={lineItems}
+          onAdd={addLineItem}
+          onRemove={removeLineItem}
+          onClear={() => setLineItems([])}
+          vat={vat}
+          onVatChange={setVat}
+          projectRef={projectRef}
+          onProjectRefChange={setProjectRef}
+          dxfSlot={
+            <DxfBuilder
+              products={catalog}
+              defaultOpen
+              onAdd={(li) => addLineItem({ ...li, meta: { ...(li.meta || {}), section: "dxf" } })}
+            />
+          }
+        />
       ) : (
         <>
           {quoteType === "customizer_quote" ? (
@@ -1033,7 +1076,7 @@ function QuoteWizard({
 
       <div className="mt-4 flex items-center justify-between gap-2">
         <p className="text-sm text-ink-muted">
-          {quoteType !== "general" ? <>Total: <span className="font-medium text-ink">{money(runningTotal)}</span></> : null}
+          Total: <span className="font-medium text-ink">{money(runningTotal)}</span>
         </p>
         <div className="flex gap-2">
           <Button type="button" variant="ghost" onClick={onCancel}>
@@ -2990,9 +3033,11 @@ function FabricationCostBuilder({
 function DxfBuilder({
   products,
   onAdd,
+  defaultOpen = false,
 }: {
   products: MarketplaceProduct[];
   onAdd: (li: QuoteLineItem) => void;
+  defaultOpen?: boolean;
 }) {
   const [process, setProcess] = useState<string>("Laser Cut");
   const [customProcess, setCustomProcess] = useState(false);
@@ -3008,8 +3053,13 @@ function DxfBuilder({
   /** Manual rate overrides (excel-style pricing). Empty = use matched catalogue/fallback. */
   const [pierceOverride, setPierceOverride] = useState("");
   const [cutRateOverride, setCutRateOverride] = useState("");
-  const [showPriceList, setShowPriceList] = useState(false);
-  /** Local excel-style price rows the user can maintain for this quote session. */
+  const [showFormatHint, setShowFormatHint] = useState(false);
+  const [rulesFileName, setRulesFileName] = useState("");
+  const [rulesStatus, setRulesStatus] = useState<{ state: "idle" | "loading" | "ok" | "err"; msg: string }>({
+    state: "idle",
+    msg: "No Excel file loaded yet.",
+  });
+  /** Rate rows loaded from the uploaded PricingRules sheet (cutPerM = KSh per metre of cut path). */
   type PriceRow = {
     id: string;
     process: string;
@@ -3017,17 +3067,38 @@ function DxfBuilder({
     thickness: string;
     pierce: string;
     cutPerM: string;
+    description: string;
   };
-  const [priceRows, setPriceRows] = useState<PriceRow[]>([
-    {
-      id: "pr-1",
-      process: "Laser Cut",
-      material: "Mild Steel",
-      thickness: "3",
-      pierce: "25",
-      cutPerM: "800",
-    },
-  ]);
+  const [priceRows, setPriceRows] = useState<PriceRow[]>([]);
+
+  async function handleRulesFile(file: File) {
+    setRulesFileName(file.name);
+    setRulesStatus({ state: "loading", msg: "Reading Excel file…" });
+    try {
+      const res = await readDxfPricingSheet(file);
+      setPriceRows(
+        res.rules.map((r) => ({
+          id: uid("PR"),
+          process: "",
+          material: r.material,
+          thickness: String(r.thickness),
+          pierce: String(r.pierceCost ?? 0),
+          // Sheet cutRate is KSh per mm of cut path → KSh per metre for the row.
+          cutPerM: String(Math.round((r.cutRate ?? 0) * 1000 * 1e6) / 1e6),
+          description: r.description || "",
+        })),
+      );
+      const noCut = res.missingCutRate ? ` · ${res.missingCutRate} row(s) had no cutRate` : "";
+      setRulesStatus({
+        state: "ok",
+        msg: `${res.rules.length} rate rows loaded from ${res.sheet}${noCut}`,
+      });
+      toast.success("Pricing sheet loaded.");
+    } catch (e) {
+      setPriceRows([]);
+      setRulesStatus({ state: "err", msg: e instanceof Error ? e.message : "Could not read the Excel file." });
+    }
+  }
 
   const processValue = customProcess ? processCustom.trim() : process;
   const materialValue = customMaterial ? materialCustom.trim() : material;
@@ -3044,31 +3115,33 @@ function DxfBuilder({
     );
   }
 
-  // Prefer explicit overrides → local excel price list match → catalogue/fallback
+  // Prefer explicit overrides → uploaded PricingRules match → catalogue/fallback.
+  // Uploaded rows are thickness tiers: use the last row whose thickness <= the job thickness.
   const listMatch = (() => {
-    if (!materialValue || !thicknessNum) return null;
-    const mat = materialValue.toLowerCase();
+    if (!materialValue || !thicknessNum || !priceRows.length) return null;
+    const normMat = (v: string) => v.trim().toLowerCase().replace("aluminum", "aluminium");
+    const mat = normMat(materialValue);
     const proc = (processValue || "").toLowerCase();
-    const th = String(thicknessNum);
-    const row = priceRows.find((r) => {
-      const rm = r.material.trim().toLowerCase();
-      const rp = r.process.trim().toLowerCase();
-      const rt = String(Number(r.thickness) || r.thickness).trim();
-      if (!rm || !rt) return false;
-      const matOk = rm === mat || mat.includes(rm) || rm.includes(mat);
-      const thOk = rt === th || Math.abs(Number(rt) - thicknessNum) < 1e-6;
-      const procOk = !rp || !proc || rp === proc || proc.includes(rp) || rp.includes(proc);
-      return matOk && thOk && procOk;
-    });
-    if (!row) return null;
-    const pierceCost = Number(row.pierce) || 0;
-    // cutPerM is KSh per metre → convert to per mm for dxfLineTotal
-    const cutPerM = Number(row.cutPerM) || 0;
+    const candidates = priceRows
+      .filter((r) => {
+        const rm = normMat(r.material);
+        if (!rm || !(rm === mat || mat.includes(rm) || rm.includes(mat))) return false;
+        const rp = r.process.trim().toLowerCase();
+        return !rp || !proc || rp === proc || proc.includes(rp) || rp.includes(proc);
+      })
+      .sort((a, b) => Number(a.thickness) - Number(b.thickness));
+    if (!candidates.length) return null;
+    let row = candidates[0];
+    for (const r of candidates) {
+      if (Number(r.thickness) <= thicknessNum) row = r;
+      else break;
+    }
     return {
-      pierceCost,
-      cutRate: cutPerM / 1000,
+      pierceCost: Number(row.pierce) || 0,
+      // cutPerM is KSh per metre → per mm for dxfLineTotal
+      cutRate: (Number(row.cutPerM) || 0) / 1000,
       source: "list" as const,
-      note: "from excel pricing list",
+      note: row.description ? `from pricing sheet — ${row.description}` : "from pricing sheet",
     };
   })();
 
@@ -3141,8 +3214,9 @@ function DxfBuilder({
 
   return (
     <CollapsibleCard
+      defaultCollapsed={!defaultOpen}
       title="DXF / CNC / engraver / punch pricing"
-      description="Choose process and material (lists or Customize). Type any thickness in mm. Use Customize pricing for an excel-style rate list (pierce + KSh/m). Catalogue products still match when no list row applies."
+      description="Choose process and material (lists or Customize). Type any thickness in mm. Upload your PricingRules Excel sheet for pierce + cut rates; catalogue products still match when no sheet row applies."
     >
       <div className="grid gap-3 sm:grid-cols-3">
         <Field label="Process">
@@ -3222,175 +3296,111 @@ function DxfBuilder({
         </Field>
       </div>
 
-      {/* Excel-style DXF pricing list */}
+      {/* Excel PricingRules upload */}
       <div className="mb-3 rounded-lg border border-ink/10 p-3">
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <p className="text-sm font-medium">Excel pricing list</p>
-            <p className="text-xs text-ink-muted">
-              Customize pierce (KSh each) and cut rate (KSh per metre). Rows matching process ·
-              material · thickness are used before catalogue defaults.
-            </p>
-          </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() => setShowPriceList((v) => !v)}
-          >
-            {showPriceList ? "Hide list" : "Customize pricing"}
-          </Button>
-        </div>
-
-        {showPriceList ? (
-          <div className="space-y-2">
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[640px] border-collapse text-sm">
-                <thead>
-                  <tr className="bg-canvas text-left text-xs text-ink-muted">
-                    <th className="p-1.5">Process</th>
-                    <th className="p-1.5">Material</th>
-                    <th className="p-1.5">Thickness (mm)</th>
-                    <th className="p-1.5">Pierce (KSh)</th>
-                    <th className="p-1.5">Cut (KSh/m)</th>
-                    <th className="p-1.5 w-10" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {priceRows.map((row) => (
-                    <tr key={row.id} className="border-t border-ink/5">
-                      <td className="p-1">
-                        <Input
-                          className="h-8"
-                          value={row.process}
-                          onChange={(e) =>
-                            setPriceRows((rows) =>
-                              rows.map((r) =>
-                                r.id === row.id ? { ...r, process: e.target.value } : r,
-                              ),
-                            )
-                          }
-                        />
-                      </td>
-                      <td className="p-1">
-                        <Input
-                          className="h-8"
-                          value={row.material}
-                          onChange={(e) =>
-                            setPriceRows((rows) =>
-                              rows.map((r) =>
-                                r.id === row.id ? { ...r, material: e.target.value } : r,
-                              ),
-                            )
-                          }
-                        />
-                      </td>
-                      <td className="p-1">
-                        <Input
-                          className="h-8 w-24"
-                          type="number"
-                          min={0}
-                          step="any"
-                          value={row.thickness}
-                          onChange={(e) =>
-                            setPriceRows((rows) =>
-                              rows.map((r) =>
-                                r.id === row.id ? { ...r, thickness: e.target.value } : r,
-                              ),
-                            )
-                          }
-                        />
-                      </td>
-                      <td className="p-1">
-                        <Input
-                          className="h-8 w-28"
-                          type="number"
-                          min={0}
-                          value={row.pierce}
-                          onChange={(e) =>
-                            setPriceRows((rows) =>
-                              rows.map((r) =>
-                                r.id === row.id ? { ...r, pierce: e.target.value } : r,
-                              ),
-                            )
-                          }
-                        />
-                      </td>
-                      <td className="p-1">
-                        <Input
-                          className="h-8 w-28"
-                          type="number"
-                          min={0}
-                          value={row.cutPerM}
-                          onChange={(e) =>
-                            setPriceRows((rows) =>
-                              rows.map((r) =>
-                                r.id === row.id ? { ...r, cutPerM: e.target.value } : r,
-                              ),
-                            )
-                          }
-                        />
-                      </td>
-                      <td className="p-1">
-                        <Button
-                          type="button"
-                          size="icon"
-                          variant="ghost"
-                          className="h-8 w-8"
-                          onClick={() =>
-                            setPriceRows((rows) => rows.filter((r) => r.id !== row.id))
-                          }
-                        >
-                          <Trash2 className="size-3.5" />
-                        </Button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() =>
-                setPriceRows((rows) => [
-                  ...rows,
-                  {
-                    id: uid("PR"),
-                    process: processValue || "Laser Cut",
-                    material: materialValue || "",
-                    thickness: thickness || "",
-                    pierce: "25",
-                    cutPerM: "800",
-                  },
-                ])
-              }
-            >
-              <Plus className="mr-1 size-3.5" /> Add price row
-            </Button>
-            <div className="grid gap-2 sm:grid-cols-2">
-              <Field label="Override pierce (KSh) for this job" className="mb-0" hint="optional">
-                <Input
-                  type="number"
-                  min={0}
-                  value={pierceOverride}
-                  onChange={(e) => setPierceOverride(e.target.value)}
-                  placeholder="leave blank to use list/catalogue"
-                />
-              </Field>
-              <Field label="Override cut rate (KSh/m) for this job" className="mb-0" hint="optional">
-                <Input
-                  type="number"
-                  min={0}
-                  value={cutRateOverride}
-                  onChange={(e) => setCutRateOverride(e.target.value)}
-                  placeholder="leave blank to use list/catalogue"
-                />
-              </Field>
-            </div>
+        <p className="text-sm font-medium">Excel rate sheet (import pricing)</p>
+        <button
+          type="button"
+          onClick={() => setShowFormatHint((v) => !v)}
+          className="mt-2 flex w-full items-center justify-between rounded-md border border-ink/10 px-3 py-2 text-left text-xs text-ink-muted hover:border-forest hover:text-ink"
+        >
+          <span>📋 Required Excel format (PricingRules sheet)</span>
+          <span>{showFormatHint ? "▲" : "▼"}</span>
+        </button>
+        {showFormatHint ? (
+          <div className="mt-2 rounded-md bg-canvas p-3 text-xs leading-relaxed text-ink-muted">
+            Sheet name must be <code className="text-forest">PricingRules</code>. Columns required:
+            <br />
+            <code className="text-forest">material</code> · <code className="text-forest">rangeIndex</code> ·{" "}
+            <code className="text-forest">thickness</code> · <code className="text-forest">pierceCost</code> ·{" "}
+            <code className="text-forest">cutRate</code> · <code className="text-forest">cutSpeed</code> ·{" "}
+            <code className="text-forest">description</code>
+            <br />
+            <span className="mt-1 block">
+              <code className="text-forest">cutRate</code> is KSh per mm of cut path. Each row applies from its
+              thickness upward until the next row.
+            </span>
           </div>
         ) : null}
+
+        <label
+          className="mt-2 flex cursor-pointer flex-col items-center gap-1 rounded-md border border-dashed border-ink/20 px-3 py-4 text-center text-sm text-ink-muted hover:border-forest"
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            const f = e.dataTransfer.files?.[0];
+            if (f) void handleRulesFile(f);
+          }}
+        >
+          <Upload className="size-5" />
+          <span>
+            Drop <strong className="text-forest">.xlsx / .xls</strong> pricing sheet or click to browse
+          </span>
+          {rulesFileName ? <span className="text-xs text-forest">📊 {rulesFileName}</span> : null}
+          <input
+            type="file"
+            accept=".xlsx,.xls,.csv"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleRulesFile(f);
+              e.target.value = "";
+            }}
+          />
+        </label>
+        <p
+          className={`mt-2 text-xs ${
+            rulesStatus.state === "err"
+              ? "text-clay"
+              : rulesStatus.state === "ok"
+                ? "text-forest"
+                : "text-ink-muted"
+          }`}
+        >
+          {rulesStatus.msg}
+        </p>
+
+        {listMatch ? (
+          <div className="mt-2 grid grid-cols-3 gap-2 rounded-md bg-canvas p-3 text-xs">
+            <div>
+              <p className="text-ink-muted">Pierce cost</p>
+              <p className="font-medium tabular-nums">{money(listMatch.pierceCost)}</p>
+            </div>
+            <div>
+              <p className="text-ink-muted">Cut rate</p>
+              <p className="font-medium tabular-nums">{money(listMatch.cutRate * 1000)} / m</p>
+            </div>
+            <div>
+              <p className="text-ink-muted">Range</p>
+              <p className="font-medium">{listMatch.note.replace("from pricing sheet", "").replace(/^ — /, "") || "—"}</p>
+            </div>
+          </div>
+        ) : priceRows.length && materialValue && thicknessNum ? (
+          <p className="mt-2 text-xs text-ink-muted">
+            No matching row for this material — using catalogue / default rates.
+          </p>
+        ) : null}
+
+        <div className="mt-3 grid gap-2 sm:grid-cols-2">
+          <Field label="Override pierce (KSh) for this job" className="mb-0" hint="optional">
+            <Input
+              type="number"
+              min={0}
+              value={pierceOverride}
+              onChange={(e) => setPierceOverride(e.target.value)}
+              placeholder="leave blank to use sheet/catalogue"
+            />
+          </Field>
+          <Field label="Override cut rate (KSh/m) for this job" className="mb-0" hint="optional">
+            <Input
+              type="number"
+              min={0}
+              value={cutRateOverride}
+              onChange={(e) => setCutRateOverride(e.target.value)}
+              placeholder="leave blank to use sheet/catalogue"
+            />
+          </Field>
+        </div>
       </div>
 
       <Field label="DXF file" hint="auto-computes cut length & pierces">
