@@ -3115,8 +3115,11 @@ function DxfBuilder({
     setRulesStatus({ state: "loading", msg: "Reading Excel file…" });
     try {
       const res = await readDxfPricingSheet(file);
+      const usable = res.rules.filter((r) => r.cutRate != null);
+      const noCut = res.rules.length - usable.length;
+      if (!usable.length) throw new Error("Every row is missing a cutRate — fill in the cutRate column and upload again.");
       setPriceRows(
-        res.rules.map((r) => ({
+        usable.map((r) => ({
           id: uid("PR"),
           process: "",
           material: r.material,
@@ -3127,10 +3130,11 @@ function DxfBuilder({
           description: r.description || "",
         })),
       );
-      const noCut = res.missingCutRate ? ` · ${res.missingCutRate} row(s) had no cutRate` : "";
       setRulesStatus({
         state: "ok",
-        msg: `${res.rules.length} rate rows loaded from ${res.sheet}${noCut}`,
+        msg:
+          `${usable.length} rate rows loaded from ${res.sheet}` +
+          (noCut ? ` · ${noCut} row(s) with no cutRate ignored — fill them in and re-upload` : ""),
       });
       toast.success("Pricing sheet loaded.");
     } catch (e) {
@@ -3338,6 +3342,17 @@ function DxfBuilder({
       {/* Excel PricingRules upload */}
       <div className="mb-3 rounded-lg border border-ink/10 p-3">
         <p className="text-sm font-medium">Excel rate sheet (import pricing)</p>
+        <a
+          href="/PricingRules.xlsx"
+          download="PricingRules.xlsx"
+          className="mt-2 flex items-center justify-between gap-2 rounded-md border border-forest/30 bg-leaf/40 px-3 py-2 text-xs text-forest hover:bg-leaf"
+        >
+          <span className="flex items-center gap-2">
+            <Download className="size-4" />
+            Download PricingRules.xlsx
+          </span>
+          <span className="text-ink-muted">edit the rates in Excel, then upload it back below</span>
+        </a>
         <button
           type="button"
           onClick={() => setShowFormatHint((v) => !v)}
