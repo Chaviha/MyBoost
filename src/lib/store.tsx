@@ -1,4 +1,4 @@
-import { interleaveByOwner } from "@/lib/marketplace-mix";
+import { interleaveByOwner, rotateMarketplace } from "@/lib/marketplace-mix";
 import {
   createContext,
   useContext,
@@ -154,16 +154,17 @@ export function LifeProvider({ children }: { children: ReactNode }) {
       });
       if (!response.ok) return false;
       const payload = await response.json();
-      // Alternate owners so one user's/company's items are not shown all together.
+      // Shuffle + interleave so order rotates on every refresh while still
+      // alternating between different owners/businesses (fair exposure).
       const next = {
         businesses: interleaveByOwner((Array.isArray(payload.businesses) ? payload.businesses : []).filter(hasMarketplaceCover)),
         professionals: interleaveByOwner((Array.isArray(payload.professionals) ? payload.professionals : []).filter(hasMarketplaceCover)),
         assets: interleaveByOwner((Array.isArray(payload.assets) ? payload.assets : []).filter(hasMarketplaceCover)),
-        products: Array.isArray(payload.products) ? payload.products : [],
+        products: rotateMarketplace(Array.isArray(payload.products) ? payload.products : []),
         listings: interleaveByOwner((Array.isArray(payload.listings) ? payload.listings : []).filter(hasMarketplaceCover)),
       };
-      // Keep the same object when nothing changed so the marketplace does not re-render for no reason.
-      setPublicMarketplace((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+      // Always apply the new order so a refresh visibly rotates products & businesses.
+      setPublicMarketplace(next);
       return true;
     } catch {
       // Marketplace is public and should not prevent the private workspace from loading.

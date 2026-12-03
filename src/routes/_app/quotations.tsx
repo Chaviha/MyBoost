@@ -20,7 +20,14 @@ import { downloadQuoteHtml, printQuotePdf } from "@/lib/quote-export";
 import { MoreActions } from "@/components/more-actions";
 import { CustomizerQuoteBuilder } from "@/components/customizer-quote-builder";
 import { GeneralQuotationBuilder } from "@/components/general-quotation-builder";
-import { generalTotals, initGeneralState, withVatLine, type GeneralVat } from "@/lib/general-quote";
+import { OrganicQuotationBuilder } from "@/components/organic-quotation-builder";
+import {
+  DEFAULT_PRICING,
+  generalTotals,
+  initGeneralState,
+  withAdjustmentLines,
+  type GeneralPricing,
+} from "@/lib/general-quote";
 import { CollapsibleCard } from "@/components/collapsible-card";
 import { Toolbar } from "@/components/app-shell";
 import { EmptyState } from "@/components/empty-state";
@@ -67,11 +74,19 @@ import { readDxfPricingSheet } from "@/lib/dxf-pricing-sheet";
 import { useLife } from "@/lib/store";
 import type { MarketplaceProduct, Quotation, QuoteLineItem, QuoteType } from "@/lib/types";
 
+/** Types offered when creating a new quote. Older types stay in QUOTE_TYPES so saved quotes still open and edit. */
+const CHOOSABLE_QUOTE_TYPES: QuoteType[] = ["general", "organic"];
+
 const QUOTE_TYPES: { value: QuoteType; label: string; blurb: string }[] = [
   {
     value: "general",
     label: "General",
-    blurb: "Products, DXF/CNC cuts, material credits, fabrication, labour & extras, VAT",
+    blurb: "Products, DXF/CNC cuts, reusable material, fabrication, labour & extras, profit margin, discount, VAT",
+  },
+  {
+    value: "organic",
+    label: "Organic quotation",
+    blurb: "Free-form lines — description, qty and price, VAT and notes",
   },
   {
     value: "steel",
@@ -775,13 +790,13 @@ function QuoteWizard({
   // "General" quotes: line items are tagged by section; VAT is derived from the settings below.
   const generalInit = useMemo(
     () =>
-      initial?.quoteType === "general"
+      initial?.quoteType === "general" || initial?.quoteType === "organic"
         ? initGeneralState(initial.lineItems, Number(initial.total) || 0)
         : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
-  const [vat, setVat] = useState<GeneralVat>(generalInit?.vat ?? { apply: true, rate: "16" });
+  const [pricing, setPricing] = useState<GeneralPricing>(generalInit?.pricing ?? { ...DEFAULT_PRICING });
   const [projectRef, setProjectRef] = useState("");
   const [lineItems, setLineItems] = useState<QuoteLineItem[]>(
     generalInit?.items ?? initial?.lineItems ?? [],
@@ -859,9 +874,12 @@ function QuoteWizard({
     return Array.from(byId.values());
   }, [businessServices, selectedBusiness?.business_name, catalog]);
 
+  // Organic quotes have no margin / discount — only VAT.
+  const activePricing: GeneralPricing =
+    quoteType === "organic" ? { ...pricing, margin: "0", discount: "0" } : pricing;
   const runningTotal =
-    quoteType === "general"
-      ? generalTotals(lineItems, vat).grand
+    quoteType === "general" || quoteType === "organic"
+      ? generalTotals(lineItems, activePricing).grand
       : lineItems.reduce((s, li) => s + li.amount, 0);
 
   function addLineItem(li: QuoteLineItem) {
@@ -878,17 +896,29 @@ function QuoteWizard({
     if (selected.user_id && selected.user_id === currentUser.user_id) {
       return toast.error("You cannot send a quotation to your own account. Choose a different customer.");
     }
+    if (quoteType === "organic") {
+      if (!lineItems.length) return toast.error("Add at least one line.");
+      if (runningTotal <= 0) return toast.error("The total must be more than zero.");
+      onSubmit({
+        customerId,
+        total: String(runningTotal),
+        notes,
+        quoteType: "organic",
+        lineItems: withAdjustmentLines(lineItems, activePricing),
+      });
+      return;
+    }
     if (quoteType === "general") {
       if (!lineItems.length) return toast.error("Add at least one item.");
-      const { grand } = generalTotals(lineItems, vat);
-      if (grand <= 0) return toast.error("The total must be more than zero — check your credits.");
+      const { grand } = generalTotals(lineItems, pricing);
+      if (grand <= 0) return toast.error("The total must be more than zero.");
       const ref = projectRef.trim();
       onSubmit({
         customerId,
         total: String(grand),
         notes: ref ? `Ref: ${ref}${notes.trim() ? `\n${notes}` : ""}` : notes,
         quoteType: "general",
-        lineItems: withVatLine(lineItems, vat),
+        lineItems: withAdjustmentLines(lineItems, pricing),
       });
       return;
     }
@@ -907,7 +937,7 @@ function QuoteWizard({
   if (!quoteType) {
     return (
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        {QUOTE_TYPES.map((t) => (
+        {QUOTE_TYPES.filter((t) => CHOOSABLE_QUOTE_TYPES.includes(t.value)).map((t) => (
           <button
             key={t.value}
             type="button"
@@ -930,6 +960,7 @@ function QuoteWizard({
         onClick={() => {
           setQuoteType(null);
           setLineItems([]);
+          setPricing({ ...DEFAULT_PRICING });
           setProjectRef("");
           setSelectedMaterialId("");
         }}
@@ -961,7 +992,15 @@ function QuoteWizard({
         ) : null}
       </Field>
 
-      {quoteType === "general" ? (
+      {quoteType === "organic" ? (
+        <OrganicQuotationBuilder
+          items={lineItems}
+          onAdd={addLineItem}
+          onRemove={removeLineItem}
+          pricing={pricing}
+          onPricingChange={setPricing}
+        />
+      ) : quoteType === "general" ? (
         <GeneralQuotationBuilder
           products={catalog}
           customizerProducts={businessProducts || []}
@@ -969,8 +1008,8 @@ function QuoteWizard({
           onAdd={addLineItem}
           onRemove={removeLineItem}
           onClear={() => setLineItems([])}
-          vat={vat}
-          onVatChange={setVat}
+          pricing={pricing}
+          onPricingChange={setPricing}
           projectRef={projectRef}
           onProjectRefChange={setProjectRef}
           dxfSlot={

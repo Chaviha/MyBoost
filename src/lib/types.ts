@@ -457,6 +457,7 @@ export type Job = {
 
 export type QuoteType =
   | "general"
+  | "organic"
   | "steel"
   | "dxf_cut"
   | "concrete"

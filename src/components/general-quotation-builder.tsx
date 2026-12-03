@@ -12,8 +12,8 @@ import {
   generalTotals,
   r2,
   sectionOf,
+  type GeneralPricing,
   type GeneralSection,
-  type GeneralVat,
 } from "@/lib/general-quote";
 import { cn } from "@/lib/utils";
 import { CustomizerQuoteBuilder } from "@/components/customizer-quote-builder";
@@ -21,7 +21,7 @@ import type { MarketplaceProduct, Product, QuoteLineItem } from "@/lib/types";
 
 /**
  * General quotation builder — the multi-section quote from myboost-quotation.html
- * (Products · DXF/CNC · Reusable material credits · Fabrication · Labour/extras · VAT)
+ * (Products · DXF/CNC · Reusable material · Fabrication · Labour/extras · VAT)
  * rebuilt on the app's design system. Everything is stored as ordinary QuoteLineItems,
  * tagged with `meta.section`, so totals, sharing, export and acceptance work unchanged.
  */
@@ -36,8 +36,8 @@ type Props = {
   onAdd: (li: QuoteLineItem) => void;
   onRemove: (id: string) => void;
   onClear: () => void;
-  vat: GeneralVat;
-  onVatChange: (v: GeneralVat) => void;
+  pricing: GeneralPricing;
+  onPricingChange: (v: GeneralPricing) => void;
   projectRef: string;
   onProjectRefChange: (v: string) => void;
   /** The DXF / CNC pricing builder (rendered inside section 2). */
@@ -51,14 +51,14 @@ export function GeneralQuotationBuilder({
   onAdd,
   onRemove,
   onClear,
-  vat,
-  onVatChange,
+  pricing,
+  onPricingChange,
   projectRef,
   onProjectRefChange,
   dxfSlot,
 }: Props) {
   const [open, setOpen] = useState<Set<string>>(new Set(["product"]));
-  const totals = generalTotals(items, vat);
+  const totals = generalTotals(items, pricing);
 
   function toggle(id: string) {
     setOpen((prev) => {
@@ -81,9 +81,11 @@ export function GeneralQuotationBuilder({
       `CNC / DXF cutting: ${money(totals.dxf)}`,
       `Fabrication: ${money(totals.fabrication)}`,
       `Labour & extras: ${money(totals.labour)}`,
-      `Reusable material credits: − ${money(totals.credits)}`,
+      `Reusable material: ${money(totals.reusable)}`,
       `Subtotal: ${money(totals.subtotal)}`,
-      vat.apply ? `VAT (${totals.rate}%): ${money(totals.vatAmount)}` : "VAT: not applied",
+      ...(totals.profit ? [`+ Profit margin (${totals.marginRate}%): ${money(totals.profit)}`] : []),
+      ...(totals.discount ? [`− Discount (${totals.discountRate}%): ${money(totals.discount)}`] : []),
+      pricing.apply ? `+ VAT (${totals.rate}%): ${money(totals.vatAmount)}` : "VAT: not applied",
       `GRAND TOTAL: ${money(totals.grand)}`,
     ];
     navigator.clipboard
@@ -130,15 +132,15 @@ export function GeneralQuotationBuilder({
         <Section
           n={3}
           title="Reusable material"
-          badge={countBadge("credit", "credit")}
-          done={linesIn("credit").length > 0}
-          open={open.has("credit")}
-          onToggle={() => toggle("credit")}
+          badge={countBadge("reusable")}
+          done={linesIn("reusable").length > 0}
+          open={open.has("reusable")}
+          onToggle={() => toggle("reusable")}
         >
           <p className="mb-3 text-xs text-ink-muted">
-            Credit for offcuts / reusable plates or segments that reduce the material cost. Pick a
-            product built with the customizer, change its unlocked inputs, and add it as a credit —
-            the catalogue item itself is not changed.
+            Reusable plates, offcuts or segments included in this quote. Pick a product built with
+            the customizer, change its unlocked inputs, and add it — the catalogue item itself is not
+            changed.
           </p>
           <CustomizerQuoteBuilder
             products={customizerProducts}
@@ -146,33 +148,33 @@ export function GeneralQuotationBuilder({
               onAdd({
                 ...li,
                 description: `Reusable: ${li.description}`,
-                rate: r2(-Math.abs(li.rate)),
-                amount: r2(-Math.abs(li.amount)),
-                meta: { ...(li.meta || {}), section: "credit" },
+                rate: r2(Math.abs(li.rate)),
+                amount: r2(Math.abs(li.amount)),
+                meta: { ...(li.meta || {}), section: "reusable" },
               })
             }
           />
-          <p className="mb-2 mt-1 text-xs font-medium text-ink-muted">Or enter a credit manually</p>
+          <p className="mb-2 mt-1 text-xs font-medium text-ink-muted">Or enter reusable material manually</p>
           <SimpleLineForm
             descLabel="Description"
             descPlaceholder="e.g. Segment 2.00 plate"
             qtyLabel="Qty / area"
             qtyStep="0.01"
-            valueLabel="Credit value (KSh)"
-            addLabel="+ Add credit"
+            valueLabel="Value (KSh)"
+            addLabel="+ Add reusable material"
             onSubmit={(description, qty, value) =>
               onAdd({
                 line_id: uid("LI"),
                 description,
                 qty,
-                unit: "credit",
-                rate: r2(-(value / (qty || 1))),
-                amount: r2(-value),
-                meta: { section: "credit" },
+                unit: "unit",
+                rate: r2(value / (qty || 1)),
+                amount: r2(value),
+                meta: { section: "reusable" },
               })
             }
           />
-          <SectionLines items={linesIn("credit")} onRemove={onRemove} subtotal={-totals.credits} label="Total credit" />
+          <SectionLines items={linesIn("reusable")} onRemove={onRemove} subtotal={totals.reusable} label="Reusable material subtotal" />
         </Section>
 
         <Section
@@ -243,36 +245,65 @@ export function GeneralQuotationBuilder({
 
         <Section
           n={6}
-          title="VAT"
-          badge={vat.apply ? `${totals.rate}%` : "not applied"}
-          done={vat.apply}
-          open={open.has("vat")}
-          onToggle={() => toggle("vat")}
+          title="Profit margin, discount & VAT"
+          badge={[
+            totals.marginRate ? `+${totals.marginRate}%` : "",
+            totals.discountRate ? `−${totals.discountRate}%` : "",
+            pricing.apply ? `VAT ${totals.rate}%` : "no VAT",
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+          done={Boolean(totals.marginRate || totals.discountRate || pricing.apply)}
+          open={open.has("pricing")}
+          onToggle={() => toggle("pricing")}
         >
+          <p className="mb-3 text-xs text-ink-muted">
+            Applied in order: subtotal + profit margin − discount + VAT (if applied).
+          </p>
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="VAT rate (%)">
+            <Field label="+ Profit margin (%)" hint="added to the subtotal">
+              <Input
+                type="number"
+                min={0}
+                step="0.5"
+                value={pricing.margin}
+                onChange={(e) => onPricingChange({ ...pricing, margin: e.target.value })}
+              />
+            </Field>
+            <Field label="− Discount (%)" hint="taken off subtotal + profit">
               <Input
                 type="number"
                 min={0}
                 max={100}
                 step="0.5"
-                value={vat.rate}
-                onChange={(e) => onVatChange({ ...vat, rate: e.target.value })}
+                value={pricing.discount}
+                onChange={(e) => onPricingChange({ ...pricing, discount: e.target.value })}
+              />
+            </Field>
+            <Field label="+ VAT rate (%)">
+              <Input
+                type="number"
+                min={0}
+                max={100}
+                step="0.5"
+                value={pricing.rate}
+                onChange={(e) => onPricingChange({ ...pricing, rate: e.target.value })}
               />
             </Field>
             <Field label="Apply VAT?">
               <Select
-                value={vat.apply ? "yes" : "no"}
-                onChange={(e) => onVatChange({ ...vat, apply: e.target.value === "yes" })}
+                value={pricing.apply ? "yes" : "no"}
+                onChange={(e) => onPricingChange({ ...pricing, apply: e.target.value === "yes" })}
               >
                 <option value="yes">Yes — add VAT</option>
                 <option value="no">No — VAT exclusive / zero-rated</option>
               </Select>
             </Field>
           </div>
-          <div className="flex items-center justify-between rounded-md bg-canvas px-3 py-2 text-sm">
-            <span className="text-ink-muted">VAT amount</span>
-            <span className="font-medium tabular-nums">{money(totals.vatAmount)}</span>
+          <div className="flex flex-col gap-1 rounded-md bg-canvas px-3 py-2 text-sm">
+            <TotalRow label="Profit margin" value={`+ ${money(totals.profit)}`} />
+            <TotalRow label="Discount" value={`− ${money(totals.discount)}`} />
+            <TotalRow label="VAT amount" value={`+ ${money(totals.vatAmount)}`} />
           </div>
         </Section>
       </div>
@@ -284,9 +315,14 @@ export function GeneralQuotationBuilder({
           <TotalRow label="CNC / DXF cutting" value={money(totals.dxf)} />
           <TotalRow label="Fabrication" value={money(totals.fabrication)} />
           <TotalRow label="Labour & extras" value={money(totals.labour)} />
-          <TotalRow label="Reusable material credits" value={`− ${money(totals.credits)}`} className="text-forest" />
+          <TotalRow label="Reusable material" value={money(totals.reusable)} />
           <TotalRow label="Subtotal" value={money(totals.subtotal)} className="mt-1 border-t border-ink/10 pt-2" />
-          <TotalRow label={vat.apply ? `VAT (${totals.rate}%)` : "VAT (not applied)"} value={money(totals.vatAmount)} />
+          <TotalRow label={`+ Profit margin (${totals.marginRate}%)`} value={money(totals.profit)} />
+          <TotalRow label={`− Discount (${totals.discountRate}%)`} value={`− ${money(totals.discount)}`} className="text-forest" />
+          <TotalRow
+            label={pricing.apply ? `+ VAT (${totals.rate}%)` : "+ VAT (not applied)"}
+            value={money(totals.vatAmount)}
+          />
         </div>
         <div className="mt-3 flex items-center justify-between border-t border-ink/10 pt-3">
           <p className="font-medium">Grand total</p>
@@ -425,7 +461,7 @@ function SectionLines({
   );
 }
 
-/** description + qty + value row shared by credits, fabrication and labour/extras. */
+/** description + qty + value row shared by reusable material, fabrication and labour/extras. */
 function SimpleLineForm({
   descLabel,
   descPlaceholder,
